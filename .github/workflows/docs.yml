@@ -1,0 +1,111 @@
+name: Build & Deploy Docs
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      build_api:
+        description: "Generate API reference dari submodule src (uNode)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      BUILD_API: ${{ github.event_name != 'workflow_dispatch' || inputs.build_api }}
+    steps:
+      - name: Checkout (+ submodule src kalau build API)
+        uses: actions/checkout@v4
+        with:
+          submodules: ${{ env.BUILD_API == 'true' && 'true' || 'false' }}
+          fetch-depth: 1
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      # Wajib v2 classic: template templates/unode format v2, tidak kompatibel dengan DocFX v3
+      - name: Install DocFX v2
+        run: dotnet tool install -g docfx --version 2.82.0
+
+      # csproj Unity tidak di-commit di repo uNode, jadi bikin csproj sendiri untuk metadata
+      - name: Buat csproj untuk API metadata
+        if: env.BUILD_API == 'true'
+        run: |
+          cat > src/uNode3.Api.csproj <<'EOF'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <TargetFramework>netstandard2.1</TargetFramework>
+              <LangVersion>latest</LangVersion>
+              <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+              <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+              <ImplicitUsings>disable</ImplicitUsings>
+              <Nullable>disable</Nullable>
+              <DefineConstants>UNITY_EDITOR;UNITY_2022_3_OR_NEWER</DefineConstants>
+            </PropertyGroup>
+            <ItemGroup>
+              <Compile Include="Assets/uNode3/**/*.cs"
+                       Exclude="Assets/uNode3/Samples~/**/*.cs;**/bin/**/*.cs;**/obj/**/*.cs" />
+            </ItemGroup>
+          </Project>
+          EOF
+          dotnet restore src/uNode3.Api.csproj
+
+      # Patch konfigurasi khusus CI, file docfx.json asli di repo tidak perlu diubah
+      - name: Patch docfx.json untuk CI
+        run: |
+          python3 - <<'PY'
+          import json, os
+          cfg = json.load(open("docfx.json"))
+          if os.environ["BUILD_API"] == "true":
+              for m in cfg.get("metadata", []):
+                  # referensi UnityEngine/UnityEditor tidak tersedia di runner
+                  m["allowCompilationErrors"] = True
+                  m["disableGitFeatures"] = True
+          else:
+              cfg["metadata"] = []  # skip API, build manual + changelog saja
+          cfg["build"]["disableGitFeatures"] = True  # shallow clone
+          json.dump(cfg, open("docfx.json", "w"), indent=2)
+          PY
+
+      - name: Build static site (output ke _site)
+        run: docfx docfx.json
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload artifact Pages
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      # Opsional: zip hasil build, bisa didownload buat hosting lain / baca offline
+      - name: Upload hasil build sebagai artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: uNode3-docs-site
+          path: _site
+          retention-days: 30
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy ke GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
